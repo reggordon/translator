@@ -5,6 +5,7 @@
 
 
 import os
+import uuid
 import sys
 import time
 import csv
@@ -150,8 +151,10 @@ def main():
     for col in col_headers:
         if not col:
             skipped_codes.append("<empty header>")
-        elif col in supported_codes or col in LANGUAGE_MAPPING or len(col) == 2:
-            # Always use the original header, never change
+        elif col in LANGUAGE_MAPPING:
+            # Use mapped value as target code
+            valid_columns.append((col, LANGUAGE_MAPPING[col]))
+        elif col in supported_codes or len(col) == 2:
             valid_columns.append((col, col))
         else:
             skipped_codes.append(col)
@@ -194,54 +197,47 @@ def main():
         text = ' '.join(str(text).split())
         # Remove unnecessary punctuation except for basic sentence structure
         allowed_punct = set('.!?,-:;')
-        text = ''.join(ch for ch in text if ch.isalnum() or ch.isspace() or ch in allowed_punct)
+        text = ''.join(ch for ch in text if ch.isalnum() or ch.isspace() or ch in allowed_punct or ch in '<>')
         # Standardize casing (capitalize first letter, rest lower)
         if text:
             text = text[0].upper() + text[1:]
         return text
-
-    # Helper: extract bold markdown (**) and replace with placeholders
-    # Also, always preserve user-specified ignore terms (case-insensitive) as links and never translate them
-    def extract_bold(text):
-        bold_pattern = r"(\*\*([^*]+)\*\*)"
-        placeholders = {}
-        new_text = text
-        # First, handle bolds
-        bolds = re.findall(bold_pattern, new_text)
-        for i, (full, inner) in enumerate(bolds):
-            # If the bolded text matches any ignore term, always treat as link and preserve
-            matched_ignore = None
-            for term in ignore_terms:
-                if inner.strip().lower() == term.lower():
-                    matched_ignore = term
-                    break
-            if matched_ignore:
-                placeholder = f"__IGNORE_{i}__"
-                placeholders[placeholder] = f"[{matched_ignore}](#)"
-                new_text = new_text.replace(full, placeholder, 1)
-            else:
-                placeholder = f"__BOLD_{i}__"
-                placeholders[placeholder] = f"[{inner}](#)"
-                new_text = new_text.replace(full, placeholder, 1)
-        # Then, handle any remaining ignore terms (not bolded)
-        def ignore_replacer_factory(term):
-            def ignore_replacer(match):
-                idx = len([k for k in placeholders if k.startswith("__IGNORE_")])
-                placeholder = f"__IGNORE_{idx}__"
-                placeholders[placeholder] = f"[{term}](#)"
-                return placeholder
-            return ignore_replacer
-        for term in ignore_terms:
+    # Ignore terms logic: do not translate terms in ignore_terms, insert as-is
+    def ignore_terms_in_text(text, ignore_terms):
+        # Also preserve anything inside angle brackets as ignore terms
+        import re
+        markers = {}
+        # Find all <...> patterns and replace each with a unique marker as encountered
+        angle_matches = list(re.finditer(r'<[^<>]+>', text))
+        temp_text = text
+        angle_markers = {}
+        for i, match in enumerate(angle_matches):
+            orig = match.group(0)
+            marker = f"ΞΞΞANGLEBRACKET{i}ΞΞΞ"
+            temp_text = temp_text.replace(orig, marker, 1)
+            angle_markers[marker] = orig
+        # Now handle ignore_terms (excluding angle brackets already handled)
+        non_angle_ignores = [t for t in ignore_terms if not (t.startswith('<') and t.endswith('>'))]
+        sorted_terms = sorted(non_angle_ignores, key=len, reverse=True)
+        markers = dict(angle_markers)
+        for idx, term in enumerate(sorted_terms):
             pattern = re.compile(re.escape(term), re.IGNORECASE)
-            def italicize(match):
-                return f"*{match.group(0)}*"
-            new_text = pattern.sub(italicize, new_text)
-        return new_text, placeholders
+            marker = f"ΞΞΞIGNOREDTERM{idx}ΞΞΞ"
+            temp_text, n = pattern.subn(marker, temp_text)
+            if n > 0:
+                markers[marker] = term
+        return temp_text, markers
 
-    def restore_bold(text, placeholders):
-        for placeholder, link in placeholders.items():
-            text = text.replace(placeholder, link)
+    def restore_ignore_terms(text, markers):
+        import re
+        # Sort markers by length descending to avoid partial replacements
+        for marker, term in sorted(markers.items(), key=lambda x: -len(x[0])):
+            # Use re.escape to match the exact marker string
+            pattern = re.compile(re.escape(marker))
+            text = pattern.sub(term, text)
         return text
+
+    # (Bold/placeholder logic removed; only ignore terms logic remains)
 
     # Helper: run translation with timeout
     def translate_with_timeout(func, args=(), timeout=15):
@@ -267,10 +263,11 @@ def main():
             lang_code = col_name
             col_idx = df.columns.get_loc(col_name)
             print(f"Translating column: {col_name} (using code: {target_code})")
-            print(f"[DEBUG] lang_code: {lang_code}, target_code: {target_code}")
             for row_idx in rows_to_translate:
                 english_text = str(df.iat[row_idx, 0]).strip()
-                prepped_text = preprocess_text(english_text)
+                # Replace ignore terms with markers
+                text_for_translation, ignore_markers = ignore_terms_in_text(english_text, ignore_terms)
+                prepped_text = preprocess_text(text_for_translation)
                 # Always translate and overwrite, regardless of current cell contents
                 try:
                     translated = None
@@ -306,6 +303,8 @@ def main():
                     if error:
                         raise error
                     translated_str = str(translated)
+                    # Restore ignore terms
+                    translated_str = restore_ignore_terms(translated_str, ignore_markers)
                     df.iat[row_idx, col_idx] = translated_str
                     success_count += 1
 
