@@ -5,10 +5,8 @@ Translates the first 3 rows of the selected file and prints the results for revi
 """
 import os
 import sys
-import pandas as pd
 from deep_translator import GoogleTranslator, LibreTranslator
-import re
-import string
+import pandas as pd
 
 def list_excel_files():
     return [f for f in os.listdir('.') if f.endswith('.xlsx')]
@@ -29,9 +27,7 @@ def main():
         from language_mapping import LANGUAGE_MAPPING
     except ImportError:
         LANGUAGE_MAPPING = {}
-    import pandas as pd
     from langdetect import detect, LangDetectException
-    import difflib
     suspect_translations = []
     # Prompt for source language code
     default_source_lang = "en"
@@ -76,7 +72,7 @@ def main():
 
     # Requirements check (minimal)
     try:
-        import pandas, openpyxl, deep_translator
+        import openpyxl
     except ImportError as e:
         print(f"Missing required package: {e.name}. Please install all dependencies with 'pip install -r requirements.txt'.")
         sys.exit(1)
@@ -101,44 +97,35 @@ def main():
     def preprocess_text(text):
         text = ' '.join(str(text).split())
         allowed_punct = set('.!?,-:;')
-        text = ''.join(ch for ch in text if ch.isalnum() or ch.isspace() or ch in allowed_punct)
+        text = ''.join(ch for ch in text if ch.isalnum() or ch.isspace() or ch in allowed_punct or ch in '<>')
         if text:
             text = text[0].upper() + text[1:]
         return text
 
-    def extract_bold(text):
-        bold_pattern = r"(\*\*([^*]+)\*\*)"
-        placeholders = {}
-        new_text = text
-        bolds = re.findall(bold_pattern, new_text)
-        for i, (full, inner) in enumerate(bolds):
-            matched_ignore = None
-            for term in ignore_terms:
-                if inner.strip().lower() == term.lower():
-                    matched_ignore = term
-                    break
-            if matched_ignore:
-                placeholder = f"__IGNORE_{i}__"
-                placeholders[placeholder] = f"[{matched_ignore}](#)"
-                new_text = new_text.replace(full, placeholder, 1)
-            else:
-                placeholder = f"__BOLD_{i}__"
-                placeholders[placeholder] = f"[{inner}](#)"
-                new_text = new_text.replace(full, placeholder, 1)
-        def ignore_replacer_factory(term):
-            def ignore_replacer(match):
-                idx = len([k for k in placeholders if k.startswith("__IGNORE_")])
-                placeholder = f"__IGNORE_{idx}__"
-                placeholders[placeholder] = f"[{term}](#)"
-                return placeholder
-            return ignore_replacer
-        for term in ignore_terms:
+    # Ignore terms logic: do not translate terms in ignore_terms, insert as-is
+    def ignore_terms_in_text(text, ignore_terms):
+        import re
+        markers = {}
+        sorted_terms = sorted(ignore_terms, key=len, reverse=True)
+        for idx, term in enumerate(sorted_terms):
             pattern = re.compile(re.escape(term), re.IGNORECASE)
-            new_text = pattern.sub(ignore_replacer_factory(term), new_text)
-        return new_text, placeholders
+            marker = f"__IGNORE_{idx}__"
+            text, n = pattern.subn(marker, text)
+            if n > 0:
+                markers[marker] = term
+        return text, markers
+
+    def restore_ignore_terms(text, markers):
+        import re
+        for marker, term in markers.items():
+            text = re.sub(re.escape(marker), term, text, flags=re.IGNORECASE)
+        return text
+
+    def extract_bold(text):
+        # Deprecated: not used in current logic
+        return text, {}
     def restore_bold(text, placeholders):
-        for placeholder, link in placeholders.items():
-            text = text.replace(placeholder, link)
+        # Deprecated: not used in current logic
         return text
 
     # Warn if first column is empty
@@ -149,8 +136,8 @@ def main():
         df[col] = df[col].astype('object')
     # Validate columns: support EITHER all codes or all mapped names (not both)
     col_headers = [str(col).strip() for col in df.columns[1:]]
-    print("\n[DEBUG] Input column headers:", list(df.columns))
-    print("[DEBUG] Processed col_headers:", col_headers)
+    # print("\n[DEBUG] Input column headers:", list(df.columns))
+    # print("[DEBUG] Processed col_headers:", col_headers)
     try:
         code_dict = GoogleTranslator().get_supported_languages(as_dict=True)
         supported_codes = set(code_dict.values())
@@ -177,11 +164,9 @@ def main():
     exclusion_report = ""
     if skipped_codes:
         exclusion_report = f"Excluded columns (unsupported or empty): {', '.join(map(str, skipped_codes))}"
-    print("\nTesting translation on first 3 rows...")
-    # Only keep the source and valid language columns in the test output
-    # Build test_df with all valid columns (even duplicates), skipping only invalid/empty
-    # Output columns should always match input headers (or mapped names), never auto-corrected
-    test_df = df.loc[:1, list(df.columns)].copy()  # Only first 2 rows
+    print("\nTesting translation on first 4 rows...")
+    # Translate the first 4 rows of the first column into all language columns
+    test_df = df.iloc[:4, [0]].copy()  # Only first 4 rows, first column as source
     success_count = 0
     fail_count = 0
     failed_translations = []
@@ -192,11 +177,12 @@ def main():
         for col_name, target_code in valid_columns:
             lang_code = col_name
             print(f"Translating column: {col_name} (using code: {target_code})")
-            print(f"[DEBUG] lang_code: {lang_code}, target_code: {target_code}")
-            for row_idx in rows_to_translate:
+            # For each language column, add a column to test_df and fill with translation of the first column
+            for row_idx in range(min(4, len(df))):
                 source_text = str(df.iat[row_idx, 0]).strip()
-                prepped_text = preprocess_text(source_text)
-                print(f"Row {row_idx+1} ({source_lang.upper()}): {source_text}")
+                text_for_translation, ignore_markers = ignore_terms_in_text(source_text, ignore_terms)
+                prepped_text = preprocess_text(text_for_translation)
+                print(f"Row {row_idx+1} (SRC): {source_text}")
                 max_attempts = 3
                 attempt = 0
                 error = None
@@ -218,18 +204,19 @@ def main():
                         attempt += 1
                 if error:
                     test_df.at[row_idx, col_name] = f"[ERROR: {error}]"
-                    print(f"  {lang_code}: [ERROR: {error}]")
+                    print(f"  {col_name}: [ERROR: {error}]")
                     fail_count += 1
                     failed_translations.append({
                         "row": row_idx,
                         "english_text": source_text,
-                        "language_code": lang_code,
+                        "language_code": target_code,
                         "error": str(error)
                     })
                 else:
                     translated_str = str(translated)
+                    translated_str = restore_ignore_terms(translated_str, ignore_markers)
                     test_df.at[row_idx, col_name] = translated_str
-                    print(f"  {lang_code}: {translated_str}")
+                    print(f"  {col_name}: {translated_str}")
                     success_count += 1
             # --- Context-aware [BOLD] handling for test rows ---
             for (main_idx, bold_words, bold_row_idx) in bold_pairs:
